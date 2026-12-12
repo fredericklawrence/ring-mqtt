@@ -53,11 +53,35 @@ stop() {
     mosquitto_pub -i "${client_id}_pub" -L "mqtt://127.0.0.1:51883/${debug_topic}" -m "Deactivating ${type} stream due to signal from RTSP server (no more active clients or publisher ended stream)"
     mosquitto_pub -i "${client_id}_pub" -L "mqtt://127.0.0.1:51883/${command_topic}" -m "OFF"
 
-    # Send kill signal to monitor script and wait for it to exit
+    # Send kill signal to monitor script and wait for it to exit.
+    # monitor-stream.sh blocks in a `mosquitto_sub | while read` pipeline, and
+    # bash runs its TERM trap only after that pipeline ends, which it never
+    # does on its own. A bare `wait` could then hang forever, cleanup never
+    # removed the lock file, and every later start for this camera exited at
+    # once. Signal the whole process tree, wait at most 5 seconds, then KILL.
     local pids=$(jobs -pr)
-    [ -n "$pids" ] && kill $pids
+    if [ -n "$pids" ]; then
+        killtree TERM $pids
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ -z "$(jobs -pr)" ] && break
+            sleep 0.5
+        done
+        [ -n "$(jobs -pr)" ] && killtree KILL $(jobs -pr)
+    fi
     wait
     cleanup
+}
+
+# Send a signal to each pid and all of its descendants, children first
+killtree() {
+    local sig=$1; shift
+    local pid child
+    for pid in "$@"; do
+        for child in $(pgrep -P "$pid"); do
+            killtree "$sig" "$child"
+        done
+        kill -s "$sig" "$pid" 2>/dev/null
+    done
 }
 
 # If control script is still runnning send kill signal and exit
